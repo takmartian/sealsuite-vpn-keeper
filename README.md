@@ -91,10 +91,13 @@
 ```bash
 git clone https://github.com/takmartian/sealsuite-vpn-keeper.git
 cd sealsuite-vpn-keeper
-./install.sh
+sh install.sh
 ```
 
-也可以直接下载 zip 解压后进入目录执行 `./install.sh`。
+也可以直接下载 zip 解压后进入目录执行 `sh install.sh`。
+
+> GitHub 只记录文件内容、不记录权限位，所以仓库里的脚本默认不带可执行位。
+> 统一用 `sh install.sh` 调用即可；想直接 `./install.sh` 的话，先 `chmod +x *.sh scripts/*.sh`。
 
 安装脚本做四件事：
 
@@ -108,11 +111,11 @@ cd sealsuite-vpn-keeper
 ### 常用参数
 
 ```bash
-./install.sh --yes              # 全按默认来（无人值守）
-./install.sh --no-totp          # 不生成 TOTP 密钥，只用手机推送确认
-./install.sh --interval 120     # 自定义检查间隔（秒）
-./install.sh --base-dir <路径>  # 自定义安装目录
-./install.sh --no-client        # 不装客户端开机自启代理
+sh install.sh --yes              # 全按默认来（无人值守）
+sh install.sh --no-totp          # 不生成 TOTP 密钥，只用手机推送确认
+sh install.sh --interval 120     # 自定义检查间隔（秒）
+sh install.sh --base-dir <路径>  # 自定义安装目录
+sh install.sh --no-client        # 不装客户端开机自启代理
 ```
 
 ### 装到哪儿了
@@ -133,13 +136,13 @@ cd sealsuite-vpn-keeper
 
 ```bash
 # 立刻检查一次当前连接状态
-~/.sealsuite-vpn-keeper/scripts/sealsuite-vpn-status.mjs --verbose
+node ~/.sealsuite-vpn-keeper/scripts/sealsuite-vpn-status.mjs --verbose
 
 # 手动连一次（幂等：已连接就什么都不做）
-~/.sealsuite-vpn-keeper/scripts/sealsuite-vpn-status.mjs --connect --verbose
+node ~/.sealsuite-vpn-keeper/scripts/sealsuite-vpn-status.mjs --connect --verbose
 
 # 看当前动态口令 + 剩余有效秒数，跟认证器 App 对一下
-~/.sealsuite-vpn-keeper/scripts/sealsuite-vpn-status.mjs --totp-code
+node ~/.sealsuite-vpn-keeper/scripts/sealsuite-vpn-status.mjs --totp-code
 
 # 定时任务是否在跑
 launchctl list | grep sealsuite
@@ -171,7 +174,7 @@ sh uninstall.sh --purge    # 连密钥一起删
 客户端上报状态变化本身有约 20s 的延迟（`vpnStatus` 事件是连接命令返回的那一刻才落盘），所以在刚发生跳变的瞬间检测可能给出上一个状态；稳定后即刻准确。
 
 **服务端推荐 otp，但没自动重试？**
-说明本机没解析到 TOTP 密钥。跑一下 `--totp-code` 看看能不能读出来，读不到就是密钥没配好——重新跑 `./install.sh --yes` 生成，或手动把已有的 base32 密钥写进 `~/.config/sealsuite/totp.key`（`chmod 600`）。
+说明本机没解析到 TOTP 密钥。跑一下 `--totp-code` 看看能不能读出来，读不到就是密钥没配好——重新跑 `sh install.sh --yes` 生成，或手动把已有的 base32 密钥写进 `~/.config/sealsuite/totp.key`（`chmod 600`）。
 
 **想用连不通的公司 VPN / 别的线路？**
 `--server` 指定线路名，`--mode` 指定 `split`（分流，默认）或 `full`（全局）：
