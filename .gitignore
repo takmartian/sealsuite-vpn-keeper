@@ -1,0 +1,7 @@
+.DS_Store
+*.log
+*.zip
+
+# 本机生成的 TOTP 密钥文件，绝不能进仓库
+totp.key
+*.key
