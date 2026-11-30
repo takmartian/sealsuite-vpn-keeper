@@ -44,6 +44,28 @@
 //        命令返回的同一刻落盘，所以这一步是秒级的。
 //        万一没等到，才退回 CLI 查一次状态兜底(仅失败路径才会走)。
 //
+// ── 提速:缓存服务端推荐的 MFA 类型 ──────────────────────────────────────
+//
+//   第一次 connect 故意不带 --mfa-type，是为了让服务端回 3002 告诉我们它推荐哪种
+//   二次认证 —— 但那一轮探测本身要 ~20s(CLI 握手 + 建链)。服务端推荐的方式很少变,
+//   所以把它记在本地状态文件里,下次 connect 直接带上,一次就成功。
+//
+//   状态文件: ~/Library/Application Support/SealSuiteVPN/mfa-cache.json
+//             (可用 SEALSUITE_VPN_STATE_DIR 改位置)
+//
+//   如果缓存的类型这次不灵(服务端改了策略),会自动退回"不带类型重新探测",
+//   行为退回到改动前,不会卡死。
+//
+// ── 退避:服务端拒绝时别每分钟硬撞 ─────────────────────────────────────
+//
+//   服务端策略拦截时会返回 "VPN连接请求被阻断，请联系企业管理员(10210002)"。
+//   这种情况下每分钟重试一次没有意义(每次白烧 ~20s)。脚本会识别这个错误,
+//   记一次退避: 10 → 20 → 40 → 60 分钟(封顶),退避期间直接跳过,连 CLI 都不调。
+//   连上之后自动清空;也可以手工清:
+//     node scripts/sealsuite-vpn-status.mjs --reset-backoff
+//
+//   状态文件: ~/Library/Application Support/SealSuiteVPN/connect-backoff.json
+//
 // ── 二次认证(MFA) ─────────────────────────────────────────────────────
 //
 //   服务端要求二次认证时，connect 返回错误码 3002 且 stage=mfa_selection:
@@ -85,7 +107,7 @@
 import { spawn } from 'node:child_process';
 import { createHmac, randomBytes } from 'node:crypto';
 import { realpathSync } from 'node:fs';
-import { readFile, readdir, stat, writeFile, mkdir } from 'node:fs/promises';
+import { readFile, readdir, stat, writeFile, mkdir, unlink } from 'node:fs/promises';
 import net from 'node:net';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -112,6 +134,101 @@ const CODE_MFA_TYPES = new Set(['otp', 'mobile', 'email']);
 
 // 认这两个环境变量名: SEALSUITE_VPN_TOTP_SECRET(通用名) 和 SEAL_SECRET(简写)
 const TOTP_ENV_NAMES = ['SEALSUITE_VPN_TOTP_SECRET', 'SEAL_SECRET'];
+
+// ---- 本地状态 ----
+//
+// 两样东西要跨进程记住:
+//   1) 服务端上次推荐的二次认证方式。记住它就能在第一次 connect 时直接带上,
+//      省掉"先失败一次问推荐"的那一轮 —— 实测那一轮要 ~20s。
+//   2) 服务端拒绝连接时的退避窗口。避免被策略拦截时每分钟硬撞一次。
+//
+// 放在用户级 Application Support，不绑定任何项目目录。
+const STATE_DIR = process.env.SEALSUITE_VPN_STATE_DIR
+  || path.join(homedir(), 'Library/Application Support/SealSuiteVPN');
+const MFA_CACHE_FILE = path.join(STATE_DIR, 'mfa-cache.json');
+const BACKOFF_FILE = path.join(STATE_DIR, 'connect-backoff.json');
+
+// 服务端策略拦截的特征。命中就退避，不再每分钟硬重试。
+const BLOCK_ERROR_RE = /\(10210002\)|VPN连接请求被阻断|请联系企业管理员|blocked by policy/i;
+
+// 退避阶梯(分钟): 第 1 次 10 分，之后翻倍，封顶 60 分。
+const BACKOFF_STEPS_MIN = [10, 20, 40, 60];
+
+async function readJsonFile(file) {
+  try {
+    return JSON.parse(await readFile(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+async function writeJsonFile(file, obj) {
+  try {
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, JSON.stringify(obj, null, 2), { mode: 0o600 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 上次服务端推荐的二次认证方式；没有就返回 null */
+async function readMfaCache() {
+  const obj = await readJsonFile(MFA_CACHE_FILE);
+  return obj && typeof obj.recommended === 'string' ? obj.recommended : null;
+}
+
+/** 记住服务端推荐的二次认证方式 */
+async function writeMfaCache(recommended) {
+  if (!recommended || typeof recommended !== 'string') return false;
+  return await writeJsonFile(MFA_CACHE_FILE, { recommended, at: Date.now() });
+}
+
+/** 读退避状态；没有就返回 null */
+async function readBackoff() {
+  const obj = await readJsonFile(BACKOFF_FILE);
+  if (!obj || typeof obj.until !== 'number') return null;
+  return obj;
+}
+
+/**
+ * 记一次退避。阶梯递增，封顶 60 分钟。
+ * @returns {Promise<{until:number,count:number,minutes:number,code:string|null,message:string}>}
+ */
+async function recordBackoff(message) {
+  const prev = await readBackoff();
+  const count = prev && typeof prev.count === 'number' ? prev.count + 1 : 1;
+  const idx = Math.min(count - 1, BACKOFF_STEPS_MIN.length - 1);
+  const minutes = BACKOFF_STEPS_MIN[idx];
+  const text = String(message || '');
+  const codeMatch = text.match(/\((\d{5,})\)/);
+  const state = {
+    until: Date.now() + minutes * 60 * 1000,
+    count,
+    minutes,
+    code: codeMatch ? codeMatch[1] : null,
+    message: text.slice(0, 200),
+    at: Date.now(),
+  };
+  await writeJsonFile(BACKOFF_FILE, state);
+  return state;
+}
+
+/** 退避结束(或连上了)就清掉 */
+async function clearBackoff() {
+  try {
+    await unlink(BACKOFF_FILE);
+  } catch {
+    /* 本来就没有 */
+  }
+}
+
+/** 这个 MFA 类型能不能无人值守地完成 */
+function canAutoMfa(type, totpKey) {
+  if (type === 'push') return true;            // 推送到手机点确认，脚本不用输入
+  if (type === 'otp') return Boolean(totpKey);  // 本地有 TOTP 密钥才能现算
+  return false;                                 // mobile/email 必须人工
+}
 
 // CLI 报出来的说法可能随版本变，这些都算"连着"
 const CONNECTED_WORDS = new Set(['connected', 'up', 'on', '1', 'true']);
@@ -598,52 +715,82 @@ async function connectVpn({ server, mode, protocol, mfaType, totpKey, steps }) {
     return { stdinMode: 'inherit', input: null };
   };
 
-  let { res, payload } = await attempt(
-    mfaType ? ['--mfa-type', mfaType] : [],
-    await codeStdin(mfaType)
-  );
-
-  // 服务端要求二次认证(错误码 3002)
-  if (payload && payload.stage === 'mfa_selection') {
-    const available = Array.isArray(payload.available_mfa_types) ? payload.available_mfa_types : [];
-    const recommended = payload.recommended_mfa_type || null;
+  // 服务端回 3002 要求选二次认证方式时，按推荐值重试。
+  // 抽成函数，探测和回退两条路径共用。
+  const followSelection = async (selection) => {
+    const available = Array.isArray(selection.available_mfa_types) ? selection.available_mfa_types : [];
+    const recommended = selection.recommended_mfa_type || null;
     steps.push(`服务端要求二次认证(可用: ${available.join('/') || '未知'}${recommended ? `, 推荐: ${recommended}` : ''})`);
+
+    // 记住推荐值：下次 connect 直接带上，省掉一整轮探测(实测 ~20s)
+    await writeMfaCache(recommended);
 
     if (mfaType) {
       // 用户已明确指定方式，不静默降级到别的方式
       steps.push(`指定的 --mfa-type ${mfaType} 不可用，未自动降级`);
-      return { ok: false, reason: 'mfa-unavailable', payload };
+      return { res: { ok: false, stderr: '指定的 --mfa-type 不可用' }, payload: selection, reason: 'mfa-unavailable' };
     }
 
     if (recommended === 'push') {
       // push 是推送到手机点确认，全程无需输入，适合自动化
       steps.push('推荐方式为 push，自动以 --mfa-type push 重试，请在手机上确认');
-      ({ res, payload } = await attempt(['--mfa-type', 'push'], { stdinMode: 'ignore' }));
-    } else if (recommended === 'otp' && totpKey) {
+      return await attempt(['--mfa-type', 'push'], { stdinMode: 'ignore' });
+    }
+    if (recommended === 'otp' && totpKey) {
       // 本地有 TOTP 密钥 → 自动算码并通过标准输入提交
       steps.push('推荐方式为 otp，用本地 TOTP 密钥自动计算动态口令并重试');
-      ({ res, payload } = await attempt(['--mfa-type', 'otp'], await codeStdin('otp')));
-    } else {
-      // 验证码类认证必须由用户在交互终端完成，且不得经由参数/日志/聊天传递
-      const hint = payload.retry_command_hint || (mfaType ? `--mfa-type ${mfaType}` : '');
-      steps.push(`需人工完成二次认证，请在终端执行: corplink-cli vpn connect ${hint}`.trim());
-      steps.push('（验证码请直接在终端里输入，不要写进命令行参数）');
-      if (!totpKey) steps.push('若要全自动，可用 SEALSUITE_VPN_TOTP_SECRET 提供 TOTP 密钥');
-      return { ok: false, reason: 'mfa-required', payload };
+      return await attempt(['--mfa-type', 'otp'], await codeStdin('otp'));
+    }
+    // 验证码类认证必须由用户在交互终端完成，且不得经由参数/日志/聊天传递
+    const hint = selection.retry_command_hint || (mfaType ? `--mfa-type ${mfaType}` : '');
+    steps.push(`需人工完成二次认证，请在终端执行: corplink-cli vpn connect ${hint}`.trim());
+    steps.push('（验证码请直接在终端里输入，不要写进命令行参数）');
+    if (!totpKey) steps.push('若要全自动，可用 SEALSUITE_VPN_TOTP_SECRET 提供 TOTP 密钥');
+    return { res: { ok: false, stderr: '需要人工完成二次认证' }, payload: selection, reason: 'mfa-required' };
+  };
+
+  // 第一次要带的 MFA 类型:
+  //   显式 --mfa-type 优先;否则用上次服务端推荐的(存在状态文件里)。
+  //   带上它就能一次 connect 成功，省掉"先失败一次问推荐"的那一轮(实测 ~20s)。
+  const cached = mfaType || (await readMfaCache());
+  const firstType = canAutoMfa(cached, totpKey) ? cached : null;
+  if (cached && !firstType) {
+    steps.push(`缓存的 MFA 类型 ${cached} 无法自动完成，本次不带 --mfa-type 探测`);
+  } else if (firstType && !mfaType) {
+    steps.push(`沿用上次服务端推荐的 MFA 类型: ${firstType}`);
+  }
+
+  let out = await attempt(
+    firstType ? ['--mfa-type', firstType] : [],
+    await codeStdin(firstType)
+  );
+
+  if (out.payload && out.payload.stage === 'mfa_selection') {
+    out = await followSelection(out.payload);
+  } else if (!out.res.ok && firstType && !mfaType) {
+    // 缓存的类型这次不灵(服务端改了策略?)→ 退回不带类型再问一次推荐
+    steps.push(`缓存的 --mfa-type ${firstType} 本次不可用，退回不带类型重新探测`);
+    out = await attempt([], { stdinMode: 'ignore' });
+    if (out.payload && out.payload.stage === 'mfa_selection') {
+      out = await followSelection(out.payload);
     }
   }
 
+  const { res, payload, reason } = out;
+
   if (!res.ok) {
     const detail = (res.stderr || res.error || (payload && payload.error) || '').trim().slice(0, 200);
+    // payload.error 才是服务端说的原话;res.error 只是 "Command failed: ..." 这类壳
+    const message = ((payload && payload.error) || '').trim().slice(0, 200) || detail;
     steps.push(`连接命令失败: ${detail}`);
-    return { ok: false, reason: 'connect-failed', payload };
+    return { ok: false, reason: reason || 'connect-failed', payload, message };
   }
   if (payload && payload.error) {
     steps.push(`连接返回错误: ${payload.error}`);
-    return { ok: false, reason: 'connect-failed', payload };
+    return { ok: false, reason: 'connect-failed', payload, message: String(payload.error).slice(0, 200) };
   }
 
-  return { ok: true, reason: null, payload };
+  return { ok: true, reason: null, payload, message: null };
 }
 
 /**
@@ -664,6 +811,26 @@ export async function ensureSealSuiteVpnConnected(opts = {}) {
     return { connected: true, source: before.source, raw: before.raw, at: before.at, ageMs: before.ageMs, steps, action: 'none' };
   }
   steps.push(`初始判定未连接(${before.source})`);
+
+  // 1.5) 服务端刚拒绝过就先退避，别每分钟硬撞一次。
+  //     实测被策略拦截(10210002)时每分钟重试一次毫无意义，只是白烧 ~20s/次。
+  const backoff = await readBackoff();
+  if (backoff && backoff.until > Date.now()) {
+    const left = Math.max(1, Math.ceil((backoff.until - Date.now()) / 60000));
+    steps.push(`退避中(还剩 ${left} 分钟，${backoff.code ? '错误码 ' + backoff.code : '服务端拒绝'})，本次跳过重连`);
+    return {
+      connected: false,
+      source: 'backoff',
+      raw: backoff.message || null,
+      at: null,
+      ageMs: null,
+      steps,
+      action: 'skipped',
+    };
+  }
+  if (backoff) {
+    await clearBackoff(); // 退避已过期
+  }
 
   // 2) 客户端没跑就拉起来，等它的 gRPC 端口就绪
   if (!(await isClientAlive())) {
@@ -692,6 +859,12 @@ export async function ensureSealSuiteVpnConnected(opts = {}) {
   const conn = await connectVpn({ server, mode, protocol, mfaType, totpKey, steps });
 
   if (!conn.ok) {
+    const message = conn.message || '';
+    // 服务端明确拒绝(策略拦截/账号封禁) → 记退避，别再每分钟硬撞
+    if (message && BLOCK_ERROR_RE.test(message)) {
+      const bo = await recordBackoff(message);
+      steps.push(`已记录退避至 ${new Date(bo.until).toLocaleString('zh-CN')}（${bo.minutes} 分钟${bo.code ? '，错误码 ' + bo.code : ''}）`);
+    }
     return {
       connected: false,
       source: conn.reason || 'connect-failed',
@@ -702,6 +875,7 @@ export async function ensureSealSuiteVpnConnected(opts = {}) {
       action: 'failed',
     };
   }
+  await clearBackoff(); // 连上了，退避作废
   steps.push('连接命令已返回');
 
   // 4) 等日志里出现比连接开始更晚的 Connected 事件(实测与命令返回同一刻落盘)
@@ -793,6 +967,13 @@ async function main() {
 
   const verbose = argv.includes('--verbose');
   const connect = argv.includes('--connect') || process.env.SEALSUITE_VPN_AUTOCONNECT === '1';
+
+  // --reset-backoff: 手工清掉退避状态(服务端解封 / 策略放开后用)
+  if (argv.includes('--reset-backoff')) {
+    await clearBackoff();
+    console.log('已清除退避状态');
+    return;
+  }
 
   let server = null;
   const si = argv.indexOf('--server');
@@ -916,6 +1097,11 @@ async function main() {
     );
     if (result.steps?.length) {
       for (const s of result.steps) console.error(`[sealsuite-vpn]   · ${s}`);
+    }
+    const bo = await readBackoff();
+    if (bo) {
+      const left = Math.min(9999, Math.max(0, Math.ceil((bo.until - Date.now()) / 60000)));
+      console.error(`[sealsuite-vpn] 退避状态: 剩余 ${left} 分钟，已退避 ${bo.count} 次，错误码 ${bo.code || '-'}`);
     }
   }
   console.log(result.connected ? 'true' : 'false');

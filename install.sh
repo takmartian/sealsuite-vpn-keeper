@@ -238,6 +238,7 @@ cat <<EOF
   安装目录     $BASE_DIR
   密钥文件     $KEY_FILE
   运行日志     $HOME/Library/Logs/SealSuite/vpn-keeper.log
+  本地状态     $HOME/Library/Application Support/SealSuiteVPN/  (MFA 缓存 + 退避窗口)
   代理 plist   $LAUNCH_AGENTS/$KEEPALIVE_LABEL.plist
 
 常用命令:
@@ -249,6 +250,9 @@ cat <<EOF
 
   # 看当前动态口令，跟认证器 App 对一下
   "$NODE" "$BASE_DIR/scripts/sealsuite-vpn-status.mjs" --totp-code
+
+  # 服务端解封后手工清掉退避窗口
+  "$NODE" "$BASE_DIR/scripts/sealsuite-vpn-status.mjs" --reset-backoff
 
   # 卸载
   sh "$SRC_DIR/uninstall.sh"

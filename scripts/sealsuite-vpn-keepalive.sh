@@ -94,7 +94,18 @@ res=$(tail -1 "$tmp")
 
 # 只在"真的重连了"或"出问题时"才落日志，避免每分钟写一行把日志撑大
 mkdir -p "$LOG_DIR" 2>/dev/null || true
-if [ "$rc" -ne 0 ] || [ "$res" != "true" ] || grep -q '初始判定未连接' "$tmp"; then
+#
+# 退避期间(服务端明确拒绝过)不刷日志 —— 每分钟记一行没意义。
+# 但"刚开始退避"那一次要留痕，方便知道什么时候被拦的、拦了多久。
+log_it=0
+if grep -q '已记录退避' "$tmp"; then
+  log_it=1
+elif grep -q '退避中' "$tmp"; then
+  log_it=0
+elif [ "$rc" -ne 0 ] || [ "$res" != "true" ] || grep -q '初始判定未连接' "$tmp"; then
+  log_it=1
+fi
+if [ "$log_it" -eq 1 ]; then
   {
     printf '[%s] rc=%s result=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$rc" "$res"
     cat "$tmp"

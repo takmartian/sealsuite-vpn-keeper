@@ -30,6 +30,50 @@
 4. 连上后轮询日志等 `vpnStatus` 变 Connected（实测该事件恰好在 connect 命令返回的同一刻落盘，所以这步是秒级的）
 5. 万一没等到，才退回 CLI 查一次状态兜底（仅失败路径才走）
 
+## 提速：缓存服务端推荐的 MFA 类型
+
+第一次 `connect` 故意不带 `--mfa-type`，是为了让服务端回 3002 告诉我们它推荐哪种二次认证。但那一轮探测本身要 **~20 秒**（CLI 握手 + 建链），而服务端推荐的方式几乎不变。
+
+所以脚本把推荐值记在本地状态文件里，下次 `connect` 直接带上，一次就成功：
+
+| | 改动前 | 改动后 |
+| --- | --- | --- |
+| connect 次数 | 2 次（先失败问推荐，再带类型重试） | **1 次** |
+| 重连总耗时 | ~55s | **~31s** |
+
+状态文件：`~/Library/Application Support/SealSuiteVPN/mfa-cache.json`（可用 `SEALSUITE_VPN_STATE_DIR` 改位置）
+
+如果缓存的类型这次不灵（服务端改了策略），会自动退回"不带类型重新探测"，行为退回到改动前，不会卡死。
+
+## 退避：服务端拒绝时别每分钟硬撞
+
+服务端策略拦截时会返回：
+
+```
+VPN连接请求被阻断，请联系企业管理员(10210002)
+```
+
+这种情况下每分钟重试一次毫无意义——每次白烧 ~20 秒。实测连续两天被拦时，脚本硬撞了 **672 次**，累计约 **3.7 小时**的无效重连。
+
+现在脚本会识别这个错误，记一次退避：
+
+| 第几次失败 | 退避时长 |
+| --- | --- |
+| 1 | 10 分钟 |
+| 2 | 20 分钟 |
+| 3 | 40 分钟 |
+| 4+ | 60 分钟（封顶） |
+
+退避期间直接跳过，**连 CLI 都不调**（40ms 返回），日志也不会每分钟刷一行。连上之后自动清空。
+
+手工清除：
+
+```bash
+node ~/.sealsuite-vpn-keeper/scripts/sealsuite-vpn-status.mjs --reset-backoff
+```
+
+> 这个错误码是服务端的策略拦截（账号被禁 / 设备不合规），本地改不了，需要联系企业管理员。
+
 ## 二次认证（MFA）怎么处理
 
 服务端要求二次认证时，connect 返回错误码 3002 且 `stage=mfa_selection`，形如：
@@ -127,6 +171,7 @@ sh install.sh --no-client        # 不装客户端开机自启代理
 | 客户端自启 plist | `~/Library/LaunchAgents/com.sealsuite.client.plist` |
 | TOTP 密钥 | `~/.config/sealsuite/totp.key`（600） |
 | 运行日志 | `~/Library/Logs/SealSuite/vpn-keeper.log` |
+| 本地状态 | `~/Library/Application Support/SealSuiteVPN/`（MFA 类型缓存 + 退避窗口） |
 
 日志只在**真的重连了**或**出问题时**才写，不会每分钟堆一行。
 
@@ -143,6 +188,9 @@ node ~/.sealsuite-vpn-keeper/scripts/sealsuite-vpn-status.mjs --connect --verbos
 
 # 看当前动态口令 + 剩余有效秒数，跟认证器 App 对一下
 node ~/.sealsuite-vpn-keeper/scripts/sealsuite-vpn-status.mjs --totp-code
+
+# 服务端解封 / 策略放开后，手工清掉退避窗口
+node ~/.sealsuite-vpn-keeper/scripts/sealsuite-vpn-status.mjs --reset-backoff
 
 # 定时任务是否在跑
 launchctl list | grep sealsuite
@@ -182,6 +230,9 @@ sh uninstall.sh --purge    # 连密钥一起删
 ```bash
 node ~/.sealsuite-vpn-keeper/scripts/sealsuite-vpn-status.mjs --connect --server "Cloud VPN" --mode split
 ```
+
+**服务端说"VPN连接请求被阻断，请联系企业管理员(10210002)"？**
+这是服务端的策略拦截，本地修不了，要找企业管理员。脚本会自动退避（10/20/40/60 分钟），不会每分钟硬撞。管理员放开后跑一次 `--connect --verbose` 即可；要是它还停在退避里，先 `--reset-backoff`。
 
 **代理没跑起来？**
 ```bash
